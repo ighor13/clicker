@@ -1,0 +1,23 @@
+# runtime / local data
+.env
+__pycache__/
+*.pyc
+profiles/
+logs/
+artifacts/
+
+# --- secrets / local-only (added 17.12.2026 before pushing to GitHub) ---
+# keys/ — ssh-ключ к VM
+keys/
+# bin/ — локальные хелперы (в них пароль sshpass)
+bin/
+# reference/ — исходники PHP + прокси + куки (312 MB, секреты)
+reference/
+# HANDOFF.md — содержит пароли (i2687w, VM)
+HANDOFF.md
+# docs/linuxvm-setup.md — содержит пароли VM
+docs/linuxvm-setup.md
+# скриншоты-артефакты
+reports/**/*.png
+reports/**/*.jpg
+image.png
