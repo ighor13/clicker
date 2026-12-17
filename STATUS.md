@@ -17,6 +17,21 @@
 
 ## В работе / следующее
 
+### 17.12.2026 23:58 — репозиторий на GitHub + итоги дня
+
+- **GitHub:** https://github.com/ighor13/clicker — ветка `master`, коммит `fcf4a210c2188f29e3a9430c3013e572c79f4831` «Initial import: clicker worker (Python + Camoucat/Camouwolf)», 19 файлов:
+  `app/clicker/*` (settings, config, logs, profiles, browser, scenario, captcha, main), `app/watch.py`, `app/smoke.py`, `app/probe_webgl.py`,
+  `Dockerfile`, `.env.example`, `.gitignore`, `STATUS.md`, `docs/myscript-architecture.md`, `docs/inventory_i2687w.md`, `reports/furgon-center_worked.md`.
+- Доступ к GitHub: deploy key `~/.ssh/id_ed25519_clicker` (в `~/.ssh/config`: `Host github.com`, `IdentitiesOnly yes`), ключ добавлен владельцем в репо (write).
+- **Секреты в репо НЕ попали** (в `.gitignore`): `.env`, `keys/` (ssh-ключ к VM), `bin/` (там пароль sshpass), `reference/` (PHP + `proxies` + `cookies`),
+  `HANDOFF.md`, `docs/linuxvm-setup.md`, `reports/**/*.png|jpg`, `image.png`, `profiles/`, `logs/`, `artifacts/`. Проверено поиском по индексу: ключей rucaptcha/anticaptcha и паролей ОС нет.
+  (В `.env.example` — только пустые заготовки; в коде — чтение ключей из env; сам `.env` лежит только на VM.)
+- Итог дня коротко: инфраструктура (VM+bhyve+Docker) → каркас воркера и сценарий ya.ru → пагинация/реклама → капча (чекбокс + click-силуэты через rucaptcha) → тест попаданий на реальной капче (`reports/captcha_test/`) → watch-vnc на wolf5 → откат моих лишних правок к версии 23:15 → GitHub.
+- **Состояние на ночь:** всё остановлено (контейнеров нет, VNC-портов нет), автоматизаций нет.
+- **Завтра по команде владельца, вручную:** поднять общий `watch-vnc` через `/opt/clicker/bin/watchvnc.sh` (или `bin/watch_start.sh` из песочницы),
+  noVNC `http://linuxvm.home.home.ighor.ru:6080/vnc.html`, скриншоты `http://linuxvm.home.home.ighor.ru:8080/`, логи `/opt/clicker/logs/worker-99.log`.
+  Цель — поймать «сложную» капчу и разобрать артефакты `_adv_*`.
+
 ### 17.12.2026 23:50 — ОТКАТ к версии на начало диалога (23:15), всё остановлено, запуск завтра вручную по команде владельца
 
 - `app/clicker/captcha.py` и копия на VM возвращены к версии 23:15 (md5 `4eef2065225c5d93e3c11bae6d57e6e7`; сверено по байткоду с `.pyc` от 23:16).
