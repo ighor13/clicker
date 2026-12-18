@@ -108,3 +108,28 @@ class Config:
         for p in self.proxies:
             out.append(self.proxy_url(p))
         return out
+
+    def proxy_weights(self) -> list[tuple[str, int]]:
+        """[(url, weight)] — вес прокси.
+
+        Как и в старом PHP, повторяющиеся строки в `proxies` = вес (вероятность использования):
+        две строки одного прокси дают ему удвоенный вес. Дополнительно можно указать вес явно:
+        `host:port 3` или `host:port<TAB>3` (второе поле — целое число).
+        Порядок — по первому появлению; строки с `#` игнорируются.
+        """
+        seen: dict[str, int] = {}
+        for raw in self.proxies:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.replace("\t", " ").split()
+            host = parts[0]
+            w = 1
+            if len(parts) > 1:
+                try:
+                    w = max(1, int(parts[1]))
+                except ValueError:
+                    w = 1
+            url = self.proxy_url(host)
+            seen[url] = seen.get(url, 0) + w
+        return list(seen.items())

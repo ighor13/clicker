@@ -26,7 +26,7 @@ import datetime as _dt
 import json as _json
 
 from .settings import (RUCAPTCHA_KEY, ANTICAPTCHA_KEY, ANTICAPTCHA_HOST, CAPTCHA_MAX_ATTEMPTS,
-                       CAPTCHA_DRY_RUN, LOGS_DIR)
+                       CAPTCHA_DRY_RUN, LOGS_DIR, CHECKBOX_WAIT_SEC)
 
 RUCAPTCHA_HOST = "https://rucaptcha.com"
 
@@ -97,11 +97,11 @@ class CaptchaSolver:
             # modern json answer: {"status":1,"request":[{"x":"65","y":"67"}, ...]}
             pts = []
             try:
-                obj = json.loads(res)
+                obj = _json.loads(res)
                 if obj.get("status") == 1 and isinstance(obj.get("request"), list):
                     pts = [(int(p["x"]), int(p["y"])) for p in obj["request"]]
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001
+                self.log.log(f"rucaptcha json parse error: {e!r}")
             if not pts:
                 pts = parse_coordinates(res)
             self.log.log(f"rucaptcha coords: {pts}")
@@ -319,15 +319,24 @@ class CaptchaSolver:
                 await page.mouse.click(cx, cy)
             else:
                 await el.click(timeout=5000)
-            await page.wait_for_timeout(6000)
-            still = await page.evaluate(js_has)
-            if not still:
-                return True
-            await page.wait_for_timeout(4000)
-            still = await page.evaluate(js_has)
-            if not still:
-                return True
-            self.log.log("captcha: still present after checkbox click")
+            # Виджет после клика может долго «думать» (спиннер вместо галочки): до минуты.
+            # Каждые 2 с проверяем: 1) капча ушла -> решение; 2) появилась AdvancedCaptcha
+            # («Нажмите в таком порядке») -> выходим, чтобы check_captcha передал её в solve_advanced.
+            js_adv = "() => !!document.querySelector('.AdvancedCaptcha, .advanced-captcha-form')"
+            waited = 0
+            while waited < CHECKBOX_WAIT_SEC:
+                await page.wait_for_timeout(2000)
+                waited += 2
+                if not await page.evaluate(js_has):
+                    self.log.log(f"captcha: checkbox passed after {waited}s")
+                    return True
+                try:
+                    if await page.evaluate(js_adv):
+                        self.log.log(f"captcha: AdvancedCaptcha appeared after {waited}s -> rucaptcha")
+                        return False
+                except Exception:
+                    pass
+            self.log.log(f"captcha: still present after checkbox click (+{waited}s)")
             return False
         except Exception as e:  # noqa: BLE001
             self.log.log(f"captcha checkbox click failed: {e!r}")

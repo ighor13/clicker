@@ -61,6 +61,9 @@ class BrowserSession:
             persistent_context=True,
             user_data_dir=str(self.profiles.data_dir(self.profile["id"])),
             fingerprint=self.profile.get("fingerprint") or None,
+            # прижимаем число ядер (navigator.hardwareConcurrency) к значению из отпечатка,
+            # а не к числу vCPU хоста (на VM было 24 — для Windows-ноутбука палево)
+            pin_cpu_cores=True,
         )
         if self.proxy:
             kwargs["proxy"] = {"server": self.proxy}

@@ -13,13 +13,95 @@ from .captcha import CaptchaSolver
 from .config import Config, Task
 from .logs import Logger
 from .settings import (MAX_PAGES, CLICK_BUDGET, WALK_SLEEP_SEC, SEARCH_URL, WALK_TARGET_CLICK,
-                       WALK_DWELL_MIN, WALK_DWELL_MAX)
+                       WALK_DWELL_MIN, WALK_DWELL_MAX,
+                       GOTO_TIMEOUT_MS, NAV_TIMEOUT_MS, SEARCH_INPUT_TIMEOUT_MS, SERP_READY_TIMEOUT_MS,
+                       LOAD_STATE_TIMEOUT_MS, NETWORK_IDLE_TIMEOUT_MS)
+
+SEARCH_INPUT_SELECTORS = 'input[name="text"], textarea[name="text"], #text'
 
 EXCLUDE_MARKS = ("yandex", "ya.cc", "bing.com", "google.ru", "google.com", "huawei.com",
                  "apple.com", "go.mail.ru")
 
 CAPTCHA_SELECTORS = ".CheckboxCaptcha, .AdvancedCaptcha, #captcha, [id*=captcha i]"
+
+# классификация страницы в дампе (заголовок + текст страницы, регистр не важен)
+PAGE_KIND_PATTERNS = (
+    ("yandex_browser_promo", ("Яндекс Браузер", "Скачать Яндекс", "Установить Яндекс", "браузер для доступа",
+                              "Скачать браузер")),
+    ("set_default_search", ("по умолчанию", "сделать Яндекс поиском", "использовать Яндекс")),
+    ("smartcaptcha", ("Вы не робот", "SmartCaptcha", "Подтвердите, что вы не робот", "нажмите в таком порядке")),
+    ("sms_confirm", ("код из СМС", "Подтвердите номер", "введите код из")),
+    ("access_limited", ("Доступ ограничен", "Запросы с вашего устройства", "попробуйте позже")),
+    ("antibot_wait", ("Подождите", "Проверяем браузер", "Идёт проверка", "Идет проверка")),
+)
 SERP_SELECTORS = "#search-result, .serp-item, li.serp-item, [class*=serp]"
+
+# «шторка» Яндекса поверх выдачи (splashscreen-system): «Часть сайтов недоступна» /
+# «Скачайте Яндекс Браузер для доступа к российским сайтам». Показывается поверх (иногда в shadow DOM).
+CURTAIN_RX = r"Часть сайтов недоступна|Скачайте Яндекс Браузер|российским сайтам"
+
+CURTAIN_DETECT_JS = r"""() => {
+  const RX = /Часть сайтов недоступна|Скачайте Яндекс Браузер|российским сайтам/i;
+  const out = [];
+  const visit = (root, depth) => {
+    if (!root || depth > 8) return;
+    let w;
+    try { w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); } catch (e) { return; }
+    let n;
+    while ((n = w.nextNode())) {
+      const p = n.parentElement;
+      if (!p) continue;
+      const tag = (p.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+      const t = (n.nodeValue || '').trim();
+      if (!t || !RX.test(t)) continue;
+      let r = null;
+      try { r = p.getBoundingClientRect(); } catch (e) {}
+      if (r && r.width > 0 && r.height > 0) out.push(t.slice(0, 160));
+    }
+    let els = [];
+    try { els = root.querySelectorAll('*'); } catch (e) {}
+    for (const el of els) { if (el.shadowRoot) visit(el.shadowRoot, depth + 1); }
+  };
+  try { visit(document.body, 0); } catch (e) {}
+  return {found: out.length > 0, count: out.length, sample: out.slice(0, 3).join(' | ')};
+}"""
+
+CURTAIN_HIDE_JS = r"""() => {
+  const RX = /Часть сайтов недоступна|Скачайте Яндекс Браузер|российским сайтам/i;
+  let hidden = 0;
+  const seen = new Set();
+  const visit = (root, depth) => {
+    if (!root || depth > 8) return;
+    let w;
+    try { w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); } catch (e) { return; }
+    let n;
+    while ((n = w.nextNode())) {
+      const p = n.parentElement;
+      if (!p) continue;
+      const t = (n.nodeValue || '').trim();
+      if (!t || !RX.test(t)) continue;
+      let cur = p;
+      for (let i = 0; i < 14 && cur; i++) {
+        if (seen.has(cur)) break;
+        let cs = null, rect = null;
+        try { cs = getComputedStyle(cur); rect = cur.getBoundingClientRect(); } catch (e) {}
+        if (cs && rect && (cs.position === 'fixed' || cs.position === 'absolute') &&
+            rect.width * rect.height > window.innerWidth * window.innerHeight * 0.25) {
+          cur.style.setProperty('display', 'none', 'important');
+          seen.add(cur); hidden += 1;
+          break;
+        }
+        cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+    }
+    let els = [];
+    try { els = root.querySelectorAll('*'); } catch (e) {}
+    for (const el of els) { if (el.shadowRoot) visit(el.shadowRoot, depth + 1); }
+  };
+  try { visit(document.body, 0); } catch (e) {}
+  return hidden;
+}"""
 
 
 class CaptchaFound(Exception):
@@ -83,32 +165,176 @@ class Scenario:
             self.log.log("captcha NOT passed; skipping task")
         raise CaptchaFound(page.url)
 
-    async def open_search(self, page) -> None:
-        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=60000)
+    async def open_search(self, page, phrase: str | None = None) -> None:
+        # 1) DOM готов
+        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
+        # 2) полная загрузка (событие load) — мягко: на 4G может не успеть, но идём дальше
+        try:
+            await page.wait_for_load_state("load", timeout=LOAD_STATE_TIMEOUT_MS)
+        except Exception:
+            self.log.log("open_search: load event not reached in time (slow proxy?)")
+        # 3) главный признак готовности: поле поиска отрисовано и видимо (React-приложение),
+        #    иначе Enter уходит в пустоту -> search_failed
+        try:
+            await page.wait_for_selector(SEARCH_INPUT_SELECTORS, state="visible",
+                                         timeout=SEARCH_INPUT_TIMEOUT_MS)
+        except Exception:
+            self.log.log("search input did not appear after open_search (slow proxy?)")
+            await self.dump_page_state(page, "home_not_ready", phrase=phrase,
+                                       reason="search input not visible after goto ya.ru")
+        # 4) сеть успокоилась — best-effort: у Яндекса всегда есть фоновые бeконы,
+        #    поэтому networkidle не обязателен (только если быстро наступит)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=NETWORK_IDLE_TIMEOUT_MS)
+        except Exception:
+            pass
         await page.wait_for_timeout(2000 + self.rng.randint(0, 2000))
 
-    async def dump_artifacts(self, page, tag: str) -> None:
-        """Save screenshot + html on an unexpected page (never raises)."""
+    async def detect_promo_curtain(self, page) -> dict:
+        """Есть ли на странице видимая «шторка» Яндекса про Яндекс Браузер. Не бросает."""
+        try:
+            return await page.evaluate(CURTAIN_DETECT_JS)
+        except Exception:
+            return {"found": False}
+
+    async def close_promo_curtain(self, page, where: str = "") -> bool:
+        """Закрыть рекламную «шторку» Яндекса («Часть сайтов недоступна / Скачайте Яндекс Браузер»).
+
+        Порядок: Escape -> кнопки «Нет, спасибо» / «Закрыть» / «Ок» -> скрыть оверлей через JS.
+        Возвращает True, если шторка была и её удалось убрать. Никогда не бросает.
+        """
+        try:
+            info = await self.detect_promo_curtain(page)
+        except Exception:
+            return False
+        if not info.get("found"):
+            return False
+        self.log.log(f"promo curtain ({where}): {info.get('sample')!r} — закрываем")
+        self.log.event("promo_curtain", where=where, action="detected",
+                       sample=info.get("sample"), url=page.url)
+        await self.dump_page_state(page, "promo_curtain", reason=f"curtain detected ({where})")
+        for _attempt in range(3):
+            # 1) Escape
+            try:
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(500)
+            except Exception:
+                pass
+            if not (await self.detect_promo_curtain(page)).get("found"):
+                self.log.log("promo curtain closed (Escape)")
+                self.log.event("promo_curtain", where=where, action="closed_by_escape", url=page.url)
+                return True
+            # 2) кнопки закрытия (Playwright пробивает open shadow DOM)
+            clicked = None
+            for name in ("Нет, спасибо", "Закрыть", "Закрыть окно", "Close", "Ок"):
+                try:
+                    loc = page.get_by_role("button", name=name)
+                    if await loc.count() > 0:
+                        el = loc.first
+                        if await el.is_visible():
+                            await el.click(timeout=3000)
+                            clicked = name
+                            break
+                except Exception:
+                    continue
+            if clicked:
+                await page.wait_for_timeout(700)
+                self.log.log(f"promo curtain: clicked button {clicked!r}")
+                if not (await self.detect_promo_curtain(page)).get("found"):
+                    self.log.log(f"promo curtain closed (button {clicked!r})")
+                    self.log.event("promo_curtain", where=where,
+                                   action=f"closed_by_button:{clicked}", url=page.url)
+                    return True
+            # 3) жёстко: скрыть оверлей через JS (display:none у fixed/absolute-родителя с текстом)
+            try:
+                hidden = await page.evaluate(CURTAIN_HIDE_JS)
+            except Exception:
+                hidden = 0
+            if hidden:
+                await page.wait_for_timeout(300)
+                self.log.log(f"promo curtain: hidden by JS ({hidden} node(s))")
+                if not (await self.detect_promo_curtain(page)).get("found"):
+                    self.log.log("promo curtain closed (JS hide)")
+                    self.log.event("promo_curtain", where=where, action="closed_by_js", url=page.url)
+                    return True
+            await page.wait_for_timeout(400)
+        self.log.log("promo curtain NOT closed")
+        self.log.event("promo_curtain", where=where, action="not_closed", url=page.url)
+        return False
+
+    async def dump_page_state(self, page, tag: str, phrase: str | None = None,
+                              reason: str | None = None, extra: dict | None = None) -> None:
+        """Подробный дамп страницы на скипе/ошибке: PNG (full page) + HTML + JSON.
+
+        JSON: url, title, kind (классификация — промо Яндекса/капча/пустая и т.п.),
+        первые 1500 символов текста, счётчики SERP-блоков, инпутов, наличие поля поиска.
+        Никогда не бросает.
+        """
         try:
             from pathlib import Path
             import datetime as _dt
+            import json as _json
             from .settings import LOGS_DIR
             d = Path(LOGS_DIR) / tag
             d.mkdir(parents=True, exist_ok=True)
             base = d / f"{_dt.datetime.now().strftime('%H%M%S')}_{tag}"
             try:
-                base.with_suffix(".png").write_bytes(await page.screenshot(full_page=True, timeout=15000))
+                base.with_suffix(".png").write_bytes(await page.screenshot(full_page=True, timeout=20000))
             except Exception:
-                pass
+                try:
+                    base.with_suffix(".png").write_bytes(await page.screenshot(timeout=20000))
+                except Exception:
+                    pass
             try:
                 base.with_suffix(".html").write_text(await page.content(), encoding="utf-8")
             except Exception:
                 pass
-            self.log.log(f"{tag} artifacts: {base.name}.png/.html (url={page.url[:90]!r})")
+            info = {}
+            try:
+                info = await page.evaluate(
+                    """() => {
+                      const el = document.querySelector('input[name="text"], textarea[name="text"], #text');
+                      return {
+                        url: location.href, title: document.title,
+                        body: ((document.body && document.body.innerText) || '').slice(0, 1500),
+                        serpItems: document.querySelectorAll('.serp-item, li.serp-item, article, [class*=Organic]').length,
+                        inputs: document.querySelectorAll('input, textarea').length,
+                        searchInput: !!el, searchValue: (el && el.value) || '',
+                        captchaish: document.querySelectorAll('[class*=aptcha], [id*=aptcha]').length,
+                        htmlLen: (document.documentElement.outerHTML || '').length,
+                        readyState: document.readyState,
+                      };
+                    }""")
+            except Exception as e:  # noqa: BLE001
+                info = {"evaluate_error": repr(e)}
+            hay = (str(info.get("title") or "") + " " + str(info.get("body") or "")).lower()
+            kinds = [k for k, pats in PAGE_KIND_PATTERNS if any(p.lower() in hay for p in pats)]
+            if not kinds:
+                kinds = ["empty_or_unknown" if not (info.get("body") or "").strip() else "yandex_other"]
+            payload = {
+                "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+                "tag": tag, "reason": reason, "phrase": phrase,
+                "kind": kinds[0], "kinds": kinds,
+                **(extra or {}), **info,
+            }
+            base.with_suffix(".json").write_text(_json.dumps(payload, ensure_ascii=False, indent=2),
+                                                  encoding="utf-8")
+            self.log.log(f"DUMP {tag}: kind={'+'.join(kinds)} url={info.get('url')!r} "
+                         f"title={info.get('title')!r} serp={info.get('serpItems')} "
+                         f"searchInput={info.get('searchInput')} value={info.get('searchValue')!r} "
+                         f"readyState={info.get('readyState')} -> {base.name}.png/.html/.json")
+            self.log.event("page_dump", tag=tag, reason=reason, phrase=phrase,
+                           url=info.get("url"), title=info.get("title"), page_kind=kinds[0],
+                           kinds=kinds, file=base.name)
         except Exception as e:  # noqa: BLE001
-            self.log.log(f"{tag} artifacts dump failed: {e!r}")
+            self.log.log(f"{tag} page dump failed: {e!r}")
 
     async def type_query(self, page, phrase: str) -> None:
+        # на медленном прокси поле может появиться с опозданием — подождать, а не падать сразу
+        try:
+            await page.wait_for_selector(SEARCH_INPUT_SELECTORS, timeout=SEARCH_INPUT_TIMEOUT_MS)
+        except Exception:
+            pass
         sel = None
         for cand in ('input[name="text"]', "textarea[name='text']", "#text"):
             try:
@@ -121,6 +347,15 @@ class Scenario:
             self.log.log(f"search input not found for phrase {phrase!r}")
             return
         el = page.locator(sel).first
+        # поле может быть ещё не видимо/не активно (React дорисовался частично) — дождаться
+        try:
+            await el.wait_for(state="visible", timeout=SEARCH_INPUT_TIMEOUT_MS)
+            await page.wait_for_function(
+                """() => { const e = document.querySelector('input[name="text"], textarea[name="text"], #text');
+                           return !!e && !e.disabled; }""",
+                timeout=SEARCH_INPUT_TIMEOUT_MS)
+        except Exception:
+            self.log.log(f"search input not ready/visible for phrase {phrase!r} (continue anyway)")
         await el.click()
         await page.wait_for_timeout(300 + self.rng.randint(0, 700))
         # human-ish typing (Camoufox humanize also shapes keyboard timing)
@@ -131,7 +366,7 @@ class Scenario:
             # wait until real SERP blocks appear (0 hosts on page 1 was a symptom of not waiting)
             await page.wait_for_function(
                 "() => document.querySelectorAll('li.serp-item, .serp-item, article, [class*=Organic]').length > 0",
-                timeout=25000)
+                timeout=SERP_READY_TIMEOUT_MS)
         except Exception:
             await page.wait_for_timeout(4000)
         await page.wait_for_timeout(self.rng.randint(800, 2000))
@@ -139,7 +374,8 @@ class Scenario:
         if "/search" not in page.url:
             self.log.event("search_failed", phrase=phrase, url=page.url)
             self.log.log(f"SEARCH FAILED (url did not change to /search/): {page.url[:100]!r}")
-            await self.dump_artifacts(page, "searchfail")
+            await self.dump_page_state(page, "searchfail", phrase=phrase,
+                                       reason="url did not change to /search/")
             raise SearchFailed(page.url)
 
     # -- SERP -------------------------------------------------------------
@@ -246,7 +482,7 @@ class Scenario:
         if new:
             p = new[-1]
             try:
-                await p.wait_for_load_state("domcontentloaded", timeout=30000)
+                await p.wait_for_load_state("domcontentloaded", timeout=NAV_TIMEOUT_MS)
             except Exception:
                 pass
             await p.wait_for_timeout(1000 + self.rng.randint(0, 1500))
@@ -329,7 +565,7 @@ class Scenario:
         try:
             await el.scroll_into_view_if_needed(timeout=4000)
             await el.click(timeout=6000)
-            await page.wait_for_load_state("domcontentloaded", timeout=30000)
+            await page.wait_for_load_state("domcontentloaded", timeout=NAV_TIMEOUT_MS)
             await page.wait_for_timeout(1000 + self.rng.randint(0, 2000))
         except Exception:
             pass
@@ -357,7 +593,7 @@ class Scenario:
             q = dict(parse_qsl(parts.query))
             q["p"] = str(page_no - 1)
             url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), ""))
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)
             await page.wait_for_timeout(2000 + self.rng.randint(0, 2000))
             self.log.log(f"next page (goto) -> {page.url}")
             return True
@@ -368,20 +604,28 @@ class Scenario:
     async def run_task(self, session, page, task: Task) -> dict:
         """Returns stats dict. Raises CaptchaFound if a captcha appears."""
         self.log.log(f"Doing {task.phrase} => {task.domain}")
-        await self.open_search(page)
+        await self.open_search(page, task.phrase)
+        await self.close_promo_curtain(page, "home")
         await self.check_captcha(page)
         await self.type_query(page, task.phrase)
+        await self.close_promo_curtain(page, "after search")
         await self.check_captcha(page)
 
         done = CLICK_BUDGET
         page_no = 1
         clicks = 0
         visited_target = False
+        fail_clicks = 0
         while page_no <= MAX_PAGES and done > 0:
             await self.check_captcha(page)
+            await self.close_promo_curtain(page, f"page {page_no}")
             links = await self.collect_links(page, task.domain)
             n_ads = sum(1 for ln in links if ln[2])
             self.log.log(f"page {page_no}: {len(links)} hosts (ads {n_ads}): " + ", ".join((h + ("[AD]" if ad else "")) for h, _, ad in links[:15]))
+            if not links and page_no == 1:
+                # пустая выдача / промо-страница Яндекса (браузер, поиск по умолчанию и т.п.) — в дамп
+                await self.dump_page_state(page, "serp_empty", phrase=task.phrase,
+                                           reason="page 1: 0 hosts")
             num = 1
             for host, url, is_ad in links:
                 if host == task.domain:
@@ -403,6 +647,10 @@ class Scenario:
                         self.log.event('alarm_first_click', domain=host, url=url, page=page_no, pos=num)
                     tgt, _new = await self._click_link(session, page, url)
                     if tgt is None:
+                        fail_clicks += 1
+                        if fail_clicks >= 2:
+                            if await self.close_promo_curtain(page, f"after {fail_clicks} failed clicks"):
+                                fail_clicks = 0
                         num += 1
                         continue
                     visited_target = True
@@ -416,8 +664,14 @@ class Scenario:
                     rv = self.rng.random()
                     if rv < p or done < 5:
                         ext, new_tab = await self._click_link(session, page, url)
+                        if ext is None:
+                            fail_clicks += 1
+                            if fail_clicks >= 2:
+                                if await self.close_promo_curtain(page, f"after {fail_clicks} failed clicks"):
+                                    fail_clicks = 0
                         if ext is not None:
                             # any successful competitor click counts (new tab or same tab)
+                            fail_clicks = 0
                             clicks += 1
                             kind = "new-tab" if new_tab else "same-tab"
                             opened_host = _host_of(ext.url) or "?"
@@ -430,7 +684,7 @@ class Scenario:
                             else:
                                 # same-tab navigation -> go back to the SERP
                                 try:
-                                    await page.go_back(wait_until="domcontentloaded", timeout=30000)
+                                    await page.go_back(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
                                     await page.wait_for_timeout(1500)
                                 except Exception:
                                     pass

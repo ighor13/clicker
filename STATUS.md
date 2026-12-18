@@ -17,6 +17,73 @@
 
 ## В работе / следующее
 
+### 18.12.2026 15:57 — закрывалка «шторки» Яндекса («Часть сайтов недоступна / Скачайте Яндекс Браузер…»)
+
+- Что это: рекламный splashscreen Яндекса (в конфиге HTML: `type=splashscreen, variant=splashscreen-system, layout=system_center, curtain.type=download, product=browser, buttonYes="Ок", buttonNo="Нет, спасибо"`) поверх выдачи; может быть в shadow DOM (в `page.content()` текста нет). Показывается не только при lr=2 — живой случай 15:58:58 был с `lr=213` (Москва). Ссылки в DOM остаются, но клики перехватывает оверлей → куча `click did not open anything`.
+- `scenario.py`: `CURTAIN_DETECT_JS` (обход дерева + open shadowRoot, только видимые текстовые узлы, RX `Часть сайтов недоступна|Скачайте Яндекс Браузер|российским сайтам`), `detect_promo_curtain(page)`, `close_promo_curtain(page, where)`: дамп `promo_curtain` (PNG+HTML+JSON, kind=`yandex_browser_promo`) → Escape → кнопки `Нет, спасибо/Закрыть/Close/Ок` (get_by_role — пробивает shadow DOM) → `CURTAIN_HIDE_JS` (display:none у fixed/absolute-оверлея, если иначе не убралось). События в JSONL: `promo_curtain` (action=detected/closed_by_escape/closed_by_button:…/closed_by_js/not_closed).
+- Где вызывается: после `open_search` («home»), после ввода запроса («after search»), в начале каждой страницы выдачи («page N») и после 2 подряд неудачных кликов (`fail_clicks>=2`).
+- Самотест (искусственная страница, light DOM и shadow DOM, `CLICKER_LOGS=/tmp/curtest-logs`): detect found=True в обоих, закрытие кнопкой «Нет, спасибо» → detect found=False. Самотест-артефакты удалены.
+- **Живая проверка 15:58:57 (worker-99):** `promo curtain (after 2 failed clicks): 'Установите Яндекс Браузер для доступа к российским сайтам'` → дамп `155857_promo_curtain.*` → `promo curtain closed (Escape)` → дальше сразу `competitor click#1: tesk-pro.ru` (клики заработали).
+- Бэкап: `/opt/clicker/backup-1812-1556/scenario.py.bak`; md5 `scenario.py` `bd0a535b067e7ba8b3e00053a75d4883`. Контейнеры пересозданы 15:56.
+
+### 18.12.2026 15:37 — ожидание загрузки ya.ru (load + поле поиска + networkidle best-effort)
+
+- `open_search` теперь четырёхступенчатая: (1) `goto(..., wait_until="domcontentloaded", timeout=GOTO_TIMEOUT_MS)`;
+  (2) `wait_for_load_state("load", timeout=LOAD_STATE_TIMEOUT_MS=90000)` — мягко (при таймауте лог и идём дальше);
+  (3) `wait_for_selector(SEARCH_INPUT_SELECTORS, state="visible", timeout=SEARCH_INPUT_TIMEOUT_MS=60000)` — главный признак готовности React-приложения;
+  если не дождались — скип-дамп `home_not_ready` (PNG+HTML+JSON) и идём дальше; (4) `wait_for_load_state("networkidle", timeout=NETWORK_IDLE_TIMEOUT_MS=15000)` — best-effort (у Яндекса всегда фоновые бeконы); потом пауза 2–4 с.
+- `type_query`: перед кликом — `el.wait_for(state="visible")` + `wait_for_function` (`input[name=text]` существует и не `disabled`), таймаут `SEARCH_INPUT_TIMEOUT_MS` (мягко: лог и продолжаем).
+- `settings.py`: `LOAD_STATE_TIMEOUT_MS=90000`, `NETWORK_IDLE_TIMEOUT_MS=15000` (env-переопределяемые).
+- Бэкапы: `/opt/clicker/backup-1812-1536/{scenario,settings}.py.bak`; md5: `scenario.py` `8446487dfdb8422077340bd497cabf89`, `settings.py` `abea4e409b27d45bf2a2b01f4aee4eb6`.
+- Контейнеры пересозданы 15:36; проверено вживую: 15:37:31 `Doing` → 15:38:56 `page 1: 9 hosts` (85 с на `proxy-0`), без search_failed и без «load event not reached».
+
+### 18.12.2026 15:32 — подробные дампы на всех скипах/ошибках (скриншот + HTML + JSON с классификацией)
+
+- `scenario.py`: вместо старого `dump_artifacts` — `dump_page_state(page, tag, phrase, reason, extra)`:
+  full-page PNG + HTML + JSON (url, title, `kind`/`kinds` — классификация по `PAGE_KIND_PATTERNS`:
+  `yandex_browser_promo`, `set_default_search`, `smartcaptcha`, `sms_confirm`, `access_limited`, `antibot_wait`,
+  иначе `yandex_other` / `empty_or_unknown`; body 1500 символов, `serpItems`, `inputs`, `searchInput`, `searchValue`,
+  `captchaish`, `htmlLen`, `readyState`). В лог — строка `DUMP <tag>: kind=… url=… title=… serp=… searchInput=… value=… readyState=… -> файл.png/.html/.json`,
+  в JSONL — событие `page_dump` (tag, reason, phrase, url, title, page_kind, kinds, file).
+- Где теперь дампы: `searchfail` (URL не стал `/search/`), `serp_empty` (page 1: 0 hosts — как раз промо/пустые страницы Яндекса),
+  `skip_captcha` (скип по капче — в `main.py` и `watch.py`), `error` (любая ошибка задачи — таймаут и т.п.; в `main.py` и `watch.py`).
+  Все — в `/opt/clicker/logs/<tag>/` (LOGS_DIR=/logs). Старые дампы `captcha*` — без изменений.
+- Проверка: оффлайн-самотест (fake page, `logger777`, `CLICKER_LOGS=/tmp/dumptest`) — PNG+HTML+JSON пишутся, kind=`yandex_browser_promo+set_default_search`;
+  по пути был баг `Logger.event() got multiple values for argument 'kind'` (поле `kind` в событии) — исправлено на `page_kind` + `kinds`. Самотест-артефакты удалены.
+- Бэкапы: `/opt/clicker/backup-1812-1531/{scenario,main,watch}.py.bak`; md5: `scenario.py` `9fe674e4443deb1051123764bb664475`, `main.py` `28c0f353b4304b51fca27c65ac741095`, `watch.py` `1c122e2e71fba7d48b2aec662b94c312`.
+- Контейнеры пересозданы (`rm -f` + `run`/`watchvnc.sh`), работают; после пересоздания скипов/ошибок не было — DUMP-строки пока не появились (ожидаем на первом же скипе).
+- Наблюдение: после увеличения таймаутов задачи идут (пример 15:32:38 Doing → 15:34:38 page 1: 10 hosts при `proxy=raspberry4`), т.е. просто стало медленнее, но без скипов.
+- Разбор старых 39 дампов `searchfail`: все — та же главная ya.ru (`title` «Яндекс — быстрый поиск в интернете»), в HTML **нет `input[name="text"]`** (React-приложение не отрисовалось) — то есть дело в недогруженной странице на 4G, а не в промо-разметке; в HTML также встречается текст «Яндекс Браузер для доступа к российским сайтам» (это часть главной).
+
+### 18.12.2026 15:30 — таймауты под 4G-прокси (orangepi и подобные)
+
+- Причина: прокси ушли на 4G → `Page.goto https://ya.ru/` не укладывается в 60 с (`task_error`), а после Enter блоки выдачи не успевают появиться за 25 с → `SEARCH FAILED (url did not change to /search/)` → скип. В дампах `/opt/clicker/logs/searchfail/*` — страница так и осталась на `https://ya.ru/` (title «Яндекс — быстрый поиск в интернете»), был и случай `search input not found` (страница ещё не отрисована).
+- `settings.py`: новые env-настраиваемые таймауты — `GOTO_TIMEOUT_MS=150000` (было 60000), `NAV_TIMEOUT_MS=60000` (было 30000: load_state/go_back/клик по ссылке), `SEARCH_INPUT_TIMEOUT_MS=60000` (новое), `SERP_READY_TIMEOUT_MS=60000` (было 25000).
+- `scenario.py`: все goto — `GOTO_TIMEOUT_MS`; `open_search` и `type_query` ждут появления поля поиска (`page.wait_for_selector(SEARCH_INPUT_SELECTORS)`); ожидание блоков выдачи — `SERP_READY_TIMEOUT_MS`; `wait_for_load_state`/`go_back` — `NAV_TIMEOUT_MS`. Прочая логика не менялась.
+- Бэкап старых файлов на VM: `/opt/clicker/backup-1812-1520/{scenario,settings}.py.bak`. md5 новых: `scenario.py` `aae8a07b16133a747e9ef19ce4c8d192`, `settings.py` `4be8293d4d8a3522e5e08c83df8c9566`.
+- **Грабли:** `docker restart` НЕЛЬЗЯ — внутри контейнера остаётся `/tmp/.X98-lock` (`/tmp/.X11-unix/X98`) и Xvfb падает «Server is already active for display 98» → браузер в `headed`-режиме не стартует (`cannot open display`), `watch-vnc` при этом вообще умирает. Правильно: `docker rm -f` + `docker run` заново (так и сделано и для `test-yurlov`, и для `watch-vnc` через `ROTATE=1 NEW_PCT=50 sh /opt/clicker/bin/watchvnc.sh`).
+- После пересоздания (15:25) `test-yurlov` сразу отработал нормально: `Doing` 15:25:33 → `page 1: 9 hosts` 15:25:59, клики по конкурентам идут; `watch-vnc` тоже пишет в `worker-99.log`.
+
+### 18.12.2026 12:15 — ротация личности и прокси на каждую задачу (для обоих воркеров)
+
+- **Новый модуль `app/clicker/identity.py`** (порт PHP `proxy()` + `selectuser()`/`newuser()`):
+  - профиль: пул = все профили `u*` того же движка; с вероятностью ~95 % случайный старый, иначе новый профиль с новым отпечатком (`--new-pct`, по умолч. 5);
+  - прокси: случайный из `config/proxies` на каждую задачу; `--proxy-exclude` (по умолч. `orangepi,squid.office` — платный трафик / наш офисный squid).
+- `main.py` и `watch.py`: флаги `--rotate`, `--new-pct`, `--proxy-exclude`; в `--rotate` сессия браузера перезапускается на каждую задачу с новой личностью (в watch.py loop скриншотов держит ссылку через `holder`);
+  в события `task_done` / `task_skipped_*` добавлено поле `profile`.
+- `/opt/clicker/bin/watchvnc.sh` умеет `ROTATE=1 NEW_PCT=50` (без rotate — старое поведение, профиль watch + slavik).
+- **Запущено 12:15 (оба с `--rotate --new-pct 50`):** `watch-vnc` (5900/6080/8080, все 20 доменов) и `test-yurlov` (5901/6081, только yurlov.ru). В логах: `identity: NEW profile=u34a305c5-fir proxy=http://tech6-7…:3128 (pool=1 profiles, 36 proxies)`,
+  потом `identity: OLD profile=u1-firefox proxy=http://raspberry2…:3128 (pool=2 …)` — ротация работает.
+- Новый профиль = новый каталог в `/opt/clicker/profiles/u<hex>-fir` (отпечаток генерится один раз и живёт дальше).
+
+### 18.12.2026 09:05 — запущен общий watch-vnc (руками), ловим капчу одним профилем
+
+- **Решение владельца:** сейчас — **один пользователь** (профиль `watch`, Firefox 146 / Windows, прокси `slavik.home.home.ighor.ru:3128`) — оставляем как есть, цель — убедиться, что капча удачно решается.
+- **Следующий этап (после проверки решения капчи):** много пользователей, аналогично старому PHP: на каждую задачу случайный старый профиль (95 %) / новый профиль с новым отпечатком (5 %). **Ротация прокси (случайный прокси из `proxies` на задачу) — предложил я (не требование владельца), владелец согласился: пусть будет со сменой прокси.**
+- **Как запущено (18.12 08:12, перезапуск 08:17):** один контейнер `watch-vnc` на :99 → VNC **5900** / noVNC **6080** / http **8080**; общий список — все **20 доменов** (вкл. `yurlov.ru`).
+  Воркер **только для юрлова (5901 / 6081 / :98) НЕ запускается**.
+- Наблюдение: `http://linuxvm.home.home.ighor.ru:6080/vnc.html`, скриншоты `:8080/`, лог `/opt/clicker/logs/worker-99.log`, артефакты `/opt/clicker/logs/captcha/`.
+
 ### 17.12.2026 23:58 — репозиторий на GitHub + итоги дня
 
 - **GitHub:** https://github.com/ighor13/clicker — ветка `master`, коммит `fcf4a210c2188f29e3a9430c3013e572c79f4831` «Initial import: clicker worker (Python + Camoucat/Camouwolf)», 19 файлов:

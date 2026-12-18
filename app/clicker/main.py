@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .browser import BrowserSession
 from .config import Config, Task
+from .identity import NEW_PROFILE_PCT, pick_identity
 from .logs import Logger
 from .profiles import ProfileManager
 from .scenario import CaptchaFound, Scenario, SearchFailed
@@ -31,7 +32,8 @@ def in_workhours() -> bool:
 class Worker:
     def __init__(self, idx: int, cfg: Config, tasks: list[Task], pm: ProfileManager,
                  engine: str, proxy: str | None, profile_id: str | None, task_limit: int | None,
-                 idle: int, one_pass: bool):
+                 idle: int, one_pass: bool,
+                 rotate: bool = False, new_pct: int = NEW_PROFILE_PCT, proxy_exclude: str = ""):
         self.idx = idx
         self.cfg = cfg
         self.tasks = tasks
@@ -42,16 +44,21 @@ class Worker:
         self.task_limit = task_limit
         self.idle = idle
         self.one_pass = one_pass
+        self.rotate = rotate
+        self.new_pct = new_pct
+        self.proxy_exclude = proxy_exclude
         self.log = Logger(idx)
+
+    def _start_session(self, profile: dict, proxy: str | None):
+        self.log.log(f"worker {self.idx}: profile {profile['id']} engine={profile['engine']} proxy={proxy}")
+        return BrowserSession(profile, self.pm, proxy=proxy)
 
     async def run(self):
         pid = self.profile_id or f"w{self.idx}-{self.engine[:3]}"
-        profile = self.pm.get_or_create(pid, engine=self.engine, proxy=self.proxy)
-        self.log.log(f"worker {self.idx}: profile {profile['id']} engine={profile['engine']} proxy={profile.get('proxy')}")
         sc = Scenario(self.cfg, self.log)
-        session = BrowserSession(profile, self.pm, proxy=self.proxy)
-        await session.start()
-        page = await session.new_page()
+        session = None
+        page = None
+        profile = None
         n = 0
         try:
             while True:
@@ -63,13 +70,52 @@ class Worker:
                     if self.task_limit is not None and n >= self.task_limit:
                         return
                     n += 1
+                    if self.rotate:
+                        # PHP: proxy() + selectuser()/newuser() — новая личность и новый прокси на каждую задачу
+                        if session is not None:
+                            try:
+                                await session.stop()
+                            except Exception:
+                                pass
+                            session = None
+                        try:
+                            profile, px = pick_identity(self.pm, self.cfg, self.engine, self.log,
+                                                        new_pct=self.new_pct, exclude=self.proxy_exclude)
+                        except Exception as e:  # noqa: BLE001
+                            self.log.log(f"rotate: pick_identity failed {e!r}")
+                            self.log.event("task_error", phrase=task.phrase, domain=task.domain, error=repr(e))
+                            continue
+                        session = self._start_session(profile, px)
+                        try:
+                            await session.start()
+                            page = await session.new_page()
+                        except Exception as e:  # noqa: BLE001
+                            # плохой/медленный прокси и т.п. — не валим воркер, идём к следующей задаче
+                            self.log.log(f"rotate: browser start failed ({e!r}); next task")
+                            self.log.event("task_error", phrase=task.phrase, domain=task.domain, error=repr(e))
+                            try:
+                                await session.stop()
+                            except Exception:
+                                pass
+                            session = None
+                            await asyncio.sleep(2)
+                            continue
+                    elif session is None:
+                        profile = self.pm.get_or_create(pid, engine=self.engine, proxy=self.proxy)
+                        session = self._start_session(profile, self.proxy)
+                        await session.start()
+                        page = await session.new_page()
                     try:
                         stats = await sc.run_task(session, page, task)
                         self.pm.touch(profile, visits=1)
-                        self.log.event("task_done", phrase=task.phrase, domain=task.domain, **stats)
+                        self.log.event("task_done", phrase=task.phrase, domain=task.domain,
+                                       profile=profile["id"], **stats)
                     except CaptchaFound as e:
                         self.log.log(f"CAPTCHA on {e}; skipping task")
-                        self.log.event("task_skipped_captcha", phrase=task.phrase, domain=task.domain)
+                        self.log.event("task_skipped_captcha", phrase=task.phrase, domain=task.domain,
+                                       profile=profile["id"])
+                        await sc.dump_page_state(page, "skip_captcha", phrase=task.phrase,
+                                                 reason=f"captcha: {e}")
                         self.pm.touch(profile, errors=1)
                         try:
                             page = await session.new_page()
@@ -77,11 +123,18 @@ class Worker:
                             pass
                     except SearchFailed as e:
                         self.log.log(f"SEARCH FAILED ({e}); skipping task")
-                        self.log.event("task_skipped_searchfail", phrase=task.phrase, domain=task.domain)
+                        self.log.event("task_skipped_searchfail", phrase=task.phrase, domain=task.domain,
+                                       profile=profile["id"])
                         self.pm.touch(profile, errors=1)
                     except Exception as e:  # noqa: BLE001
                         self.log.log(f"task error: {e!r}")
                         self.log.event("task_error", phrase=task.phrase, domain=task.domain, error=repr(e))
+                        # скриншот/HTML/JSON состояния страницы на ошибке (таймаут и т.п.)
+                        try:
+                            await sc.dump_page_state(page, "error", phrase=task.phrase,
+                                                     reason=repr(e)[:300])
+                        except Exception:
+                            pass
                         self.pm.touch(profile, errors=1)
                     if self.task_limit is not None and n >= self.task_limit:
                         return
@@ -89,7 +142,8 @@ class Worker:
                 if self.one_pass:
                     return
         finally:
-            await session.stop()
+            if session is not None:
+                await session.stop()
 
 
 async def amain():
@@ -102,6 +156,12 @@ async def amain():
     ap.add_argument("--idle", type=int, default=IDLE_SEC)
     ap.add_argument("--one-pass", action="store_true")
     ap.add_argument("--domain", default="", help="only tasks for this domain, e.g. furgon-center.ru")
+    ap.add_argument("--rotate", action="store_true",
+                    help="новая личность+прокси на каждую задачу (как в PHP: старый профиль 95%% / новый 5%%)")
+    ap.add_argument("--new-pct", type=int, default=NEW_PROFILE_PCT,
+                    help="вероятность нового профиля в режиме --rotate, %% (по умолчанию 5)")
+    ap.add_argument("--proxy-exclude", default="",
+                    help="подстроки прокси, которые не брать при ротации (через запятую); по умолч. пусто — все прокси")
     args = ap.parse_args()
 
     cfg = Config()
@@ -115,7 +175,8 @@ async def amain():
         engine = args.engine or "firefox"
         w = Worker(i, cfg, tasks, pm, engine=engine, proxy=(args.proxy or None),
                    profile_id=(args.profile or None), task_limit=args.tasks,
-                   idle=args.idle, one_pass=args.one_pass)
+                   idle=args.idle, one_pass=args.one_pass,
+                   rotate=args.rotate, new_pct=args.new_pct, proxy_exclude=args.proxy_exclude)
         workers.append(w)
     await asyncio.gather(*(w.run() for w in workers))
 

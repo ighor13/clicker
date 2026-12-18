@@ -39,6 +39,7 @@ RUCAPTCHA_KEY = os.environ.get("RUCAPTCHA_KEY", "")
 ANTICAPTCHA_KEY = os.environ.get("ANTICAPTCHA_KEY", "")
 ANTICAPTCHA_HOST = os.environ.get("ANTICAPTCHA_HOST", "http://antigate.com")
 CAPTCHA_MAX_ATTEMPTS = int(os.environ.get("CAPTCHA_MAX_ATTEMPTS", 10))  # captcha.php: 10 attempts
+CHECKBOX_WAIT_SEC = int(os.environ.get("CHECKBOX_WAIT_SEC", 60))  # сколько ждать виджет после клика по чекбоксу (спиннер -> галочка или силуэты)
 # dry run: recognise the captcha, save the artifacts (image, page screenshot, computed clicks), do NOT click
 CAPTCHA_DRY_RUN = os.environ.get("CAPTCHA_DRY_RUN", "1") == "1"
 
@@ -48,3 +49,12 @@ WALK_TARGET_CLICK = os.environ.get("WALK_TARGET_CLICK", "0") == "1"
 # test-time overrides
 DEV_PROXY = os.environ.get("DEV_PROXY", "")   # e.g. http://tech6-0.office.furgon-center.ru:3128
 DEV_ENGINE = os.environ.get("DEV_ENGINE", "")  # firefox | chromium
+
+# --- таймауты (18.12.2026: прокси ушли на 4G — orangepi и подобные, страницы грузятся медленно) ---
+# было: goto 60000, load_state/go_back 30000, ожидание блоков выдачи 25000
+GOTO_TIMEOUT_MS = int(os.environ.get("GOTO_TIMEOUT_MS", 150000))          # page.goto (ya.ru, страница выдачи, paging)
+NAV_TIMEOUT_MS = int(os.environ.get("NAV_TIMEOUT_MS", 60000))            # wait_for_load_state / go_back / клики по ссылкам
+SEARCH_INPUT_TIMEOUT_MS = int(os.environ.get("SEARCH_INPUT_TIMEOUT_MS", 60000))  # ждать поле поиска на ya.ru
+SERP_READY_TIMEOUT_MS = int(os.environ.get("SERP_READY_TIMEOUT_MS", 60000))      # ждать появления блоков выдачи после Enter
+LOAD_STATE_TIMEOUT_MS = int(os.environ.get("LOAD_STATE_TIMEOUT_MS", 90000))        # ждать событие load после goto ya.ru (мягко)
+NETWORK_IDLE_TIMEOUT_MS = int(os.environ.get("NETWORK_IDLE_TIMEOUT_MS", 15000))   # best-effort networkidle (у Яндекса всегда есть фоновые запросы)
