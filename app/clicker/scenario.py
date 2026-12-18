@@ -431,51 +431,99 @@ class Scenario:
             return False
         return not (h == "ya.ru" or h.endswith(".ya.ru") or "yandex" in h)
 
-    async def _click_link(self, session, page, url: str):
-        """Click an anchor by href. Returns (page_or_None, new_tab).
+    # -- выбор анкора / точки клика / диагностика ---------------------------
+    ANCHOR_PICK_JS = r"""(u) => {
+      const all = [...document.querySelectorAll('a[href]')].filter(a => a.href === u || a.getAttribute('href') === u);
+      const vis = all.filter(a => {
+        const r = a.getBoundingClientRect();
+        if (r.width < 5 || r.height < 5) return false;
+        const cs = getComputedStyle(a);
+        return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity || '1') > 0.05;
+      });
+      const pool = vis.length ? vis.slice() : all.slice();
+      pool.sort((a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return rb.width * rb.height - ra.width * ra.height;
+      });
+      return {el: pool[0] || null, count: all.length, visible: vis.length};
+    }"""
 
-        new_tab=True only when the click actually opened a new tab/window
-        (the PHP `$browser->get_count()` check: `$after-$before==1`).
-        """
-        before = list(getattr(session.ctx, "pages", []) or [])
-        before_url = page.url
-        handle = await page.evaluate_handle(
-            "(u) => [...document.querySelectorAll('a[href]')].find(a => a.href === u) "
-            "|| [...document.querySelectorAll('a[href]')].find(a => a.getAttribute('href') === u)", url)
-        el = handle.as_element()
-        if el is None:
-            self.log.log(f"no anchor for {url}")
-            return None, False
+    ANCHOR_INFO_JS = r"""(e) => {
+      const r = e.getBoundingClientRect();
+      const cs = getComputedStyle(e);
+      return {cls: String(e.className || '').slice(0, 90),
+              text: ((e.innerText || e.textContent || '').trim().slice(0, 80)),
+              x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height),
+              scrollY: Math.round(window.scrollY), vh: window.innerHeight, vw: window.innerWidth,
+              display: cs.display, visibility: cs.visibility,
+              inView: r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth};
+    }"""
+
+    HIT_JS = r"""(e, pt) => {
+      const x = pt[0], y = pt[1];
+      const h = document.elementFromPoint(x, y);
+      const info = h ? {tag: h.tagName, cls: String(h.className || '').slice(0, 70),
+                        text: ((h.innerText || h.textContent || '').trim().slice(0, 60))} : null;
+      const ok = !!h && (h === e || e.contains(h) || h.contains(e));
+      return {ok: ok, info: info};
+    }"""
+
+    MARKERS_JS = r"""(pts) => {
+      const old = document.getElementById('click-diag-markers');
+      if (old) old.remove();
+      const box = document.createElement('div');
+      box.id = 'click-diag-markers';
+      box.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647';
+      pts.forEach((p, i) => {
+        const d = document.createElement('div');
+        const ax = p[0] + window.scrollX, ay = p[1] + window.scrollY;
+        d.style.cssText = 'position:absolute;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;' +
+          'background:rgba(255,0,0,.85);border:2px solid #fff;color:#fff;font:bold 11px/18px sans-serif;text-align:center;' +
+          'left:' + ax + 'px;top:' + ay + 'px;';
+        d.textContent = String(i + 1);
+        box.appendChild(d);
+      });
+      document.body.appendChild(box);
+      return true;
+    }"""
+
+    UNMARKERS_JS = "() => { const m = document.getElementById('click-diag-markers'); if (m) m.remove(); return true; }"
+
+    async def _find_anchor(self, page, url: str):
+        """Видимый анкор по href: все <a> с этим href → видимые → самый крупный (заголовок сниппета)."""
         try:
-            # 1) scroll to the element (like the PHP script: крутим до нужного места)
-            try:
-                await el.scroll_into_view_if_needed(timeout=4000)
-            except Exception:
-                await el.evaluate("(e) => e.scrollIntoView({block: 'center'})")
-                await page.wait_for_timeout(400)
-            box = await el.bounding_box()
-            if box and box.get("width", 0) > 2 and box.get("height", 0) > 2:
-                # 2) small wheel flick + mouse move to a random point inside the element + real mouse click
-                await page.mouse.wheel(0, self.rng.randint(50, 200))
-                await page.wait_for_timeout(self.rng.randint(200, 500))
-                box = await el.bounding_box() or box
-                tx = box["x"] + box["width"] * (0.3 + 0.4 * self.rng.random())
-                ty = box["y"] + box["height"] * (0.3 + 0.4 * self.rng.random())
-                await page.mouse.move(tx - self.rng.randint(20, 70), ty - self.rng.randint(10, 45), steps=10)
-                await page.wait_for_timeout(self.rng.randint(120, 400))
-                await page.mouse.move(tx, ty, steps=6)
-                await page.wait_for_timeout(self.rng.randint(120, 400))
-                await page.mouse.click(tx, ty)
-            else:
-                # element has no visible box: ElementHandle.click (real mouse events, scrolls by itself)
-                await el.click(timeout=5000)
+            h = await page.evaluate_handle(Scenario.ANCHOR_PICK_JS, url)
+            info = await h.evaluate("(o) => ({count: o.count, visible: o.visible})")
+            el = (await h.get_property("el")).as_element()
         except Exception as e:  # noqa: BLE001
-            self.log.log(f"click main path failed: {e!r}; trying ElementHandle.click")
+            self.log.log(f"anchor pick failed for {url[:80]}: {e!r}")
+            return None, {}
+        return el, info or {}
+
+    async def _pick_click_point(self, page, el, box):
+        """Точка внутри анкора, под которой реально находится сам анкор (elementFromPoint)."""
+        grid = [(0.5, 0.5), (0.35, 0.5), (0.65, 0.5), (0.5, 0.35), (0.5, 0.65),
+                (0.3, 0.4), (0.7, 0.6), (0.4, 0.6), (0.6, 0.4)]
+        self.rng.shuffle(grid)
+        # сначала случайная точка в центральной части (человекоподобно), потом сетка
+        grid.insert(0, (0.3 + 0.4 * self.rng.random(), 0.3 + 0.4 * self.rng.random()))
+        last_hit = None
+        for fx, fy in grid:
+            x = box["x"] + box["width"] * fx
+            y = box["y"] + box["height"] * fy
+            if x < 1 or y < 1:
+                continue
             try:
-                await el.click(timeout=5000)
-            except Exception as e2:  # noqa: BLE001
-                self.log.log(f"click failed {url}: {e!r} / {e2!r}")
-                return None, False
+                hit = await el.evaluate(Scenario.HIT_JS, [x, y])
+            except Exception:  # noqa: BLE001
+                hit = None
+            if hit and hit.get("ok"):
+                return x, y, hit.get("info")
+            last_hit = (hit or {}).get("info")
+        return None, None, last_hit
+
+    async def _wait_click_result(self, session, page, before, before_url):
+        """Ждём результат клика: (page|None, new_tab, причина_если_неудача)."""
         await page.wait_for_timeout(3000 + self.rng.randint(0, 3000))
         pages = list(getattr(session.ctx, "pages", []) or [])
         new = [p for p in pages if p not in before]
@@ -489,18 +537,143 @@ class Scenario:
             # the click must have REALLY opened an external site (not blank / not ya.ru)
             for _ in range(8):
                 if self._is_external(p.url):
-                    return p, True
+                    return p, True, None
                 await p.wait_for_timeout(700)
             self.log.log(f"click opened nothing useful (new tab url={p.url[:80]!r})")
+            bad = p.url
             try:
                 await p.close()
             except Exception:
                 pass
-            return None, False
+            return None, False, f"new tab not useful: {bad[:120]!r}"
         # same-tab navigation?
         if page.url != before_url and self._is_external(page.url):
-            return page, False
-        self.log.log(f"click did not open anything (url stays {page.url[:80]!r})")
+            return page, False, None
+        return None, False, "nothing opened"
+
+    async def _dump_click_fail(self, page, url: str, tried, diag: dict) -> None:
+        """Дамп на неудачном клике: скриншот с красными метками точек (куда пытались нажать) + HTML + JSON."""
+        try:
+            from pathlib import Path
+            import datetime as _dt
+            import json as _json
+            from .settings import LOGS_DIR
+            d = Path(LOGS_DIR) / "click_fail"
+            d.mkdir(parents=True, exist_ok=True)
+            base = d / f"{_dt.datetime.now().strftime('%H%M%S')}_click_fail"
+            pts = [[float(p[0]), float(p[1])] for p in tried]
+            try:
+                if pts:
+                    await page.evaluate(Scenario.MARKERS_JS, pts)
+            except Exception:
+                pass
+            try:
+                base.with_suffix(".png").write_bytes(await page.screenshot(full_page=True, timeout=20000))
+            except Exception:
+                pass
+            try:
+                await page.evaluate(Scenario.UNMARKERS_JS)
+            except Exception:
+                pass
+            try:
+                base.with_suffix(".html").write_text(await page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            payload = {
+                "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+                "url": url, "page_url": page.url,
+                "points": [{"x": round(p[0]), "y": round(p[1]), "hit": p[2]} for p in tried],
+                **(diag or {}),
+            }
+            base.with_suffix(".json").write_text(_json.dumps(payload, ensure_ascii=False, indent=2),
+                                                  encoding="utf-8")
+            self.log.log(f"click fail dump: {base.name}.png/.html/.json (points={len(pts)})")
+            self.log.event("click_fail_dump", url=url, file=base.name, points=len(pts))
+        except Exception as e:  # noqa: BLE001
+            self.log.log(f"click fail dump failed: {e!r}")
+
+    async def _click_link(self, session, page, url: str):
+        """Click an anchor by href. Returns (page_or_None, new_tab).
+
+        new_tab=True only when the click actually opened a new tab/window
+        (the PHP `$browser->get_count()` check: `$after-$before==1`).
+        Выбирается ВИДИМЫЙ анкор, точка проверяется через elementFromPoint, до 2 попыток;
+        при полной неудаче — дамп click_fail (скриншот с метками точек + HTML + JSON).
+        """
+        before = list(getattr(session.ctx, "pages", []) or [])
+        before_url = page.url
+        el, ainfo = await self._find_anchor(page, url)
+        if el is None:
+            self.log.log(f"no anchor for {url}")
+            return None, False
+        if ainfo and (ainfo.get("count", 0) > 1 or ainfo.get("visible", 0) != ainfo.get("count", 0)):
+            self.log.log(f"anchor for {url[:70]}: всего {ainfo.get('count')}, видимых {ainfo.get('visible')} — берём видимый/крупнейший")
+        tried: list[tuple[float, float, dict | None]] = []
+        errors: list[str] = []
+        last_anchor_info = None
+        for attempt in (1, 2):
+            try:
+                # 1) прокрутить к анкору и поставить его в центр экрана
+                try:
+                    await el.scroll_into_view_if_needed(timeout=4000)
+                except Exception:
+                    pass
+                try:
+                    await el.evaluate("(e) => e.scrollIntoView({block: 'center', inline: 'center'})")
+                    await page.wait_for_timeout(300)
+                except Exception:
+                    pass
+                box = await el.bounding_box()
+                if not box or box.get("width", 0) <= 2 or box.get("height", 0) <= 2:
+                    last_anchor_info = await el.evaluate(Scenario.ANCHOR_INFO_JS)
+                    errors.append(f"anchor has no visible box: {box} / {last_anchor_info}")
+                    self.log.log(f"click diag: anchor box missing for {url[:70]}: {box} / {last_anchor_info}")
+                    continue
+                # 2) небольшой скролл колесом (человекоподобно), затем снова перечитать box
+                if attempt == 1:
+                    await page.mouse.wheel(0, self.rng.randint(30, 120))
+                    await page.wait_for_timeout(self.rng.randint(200, 400))
+                    box = await el.bounding_box() or box
+                tx, ty, hit = await self._pick_click_point(page, el, box)
+                if tx is None:
+                    last_anchor_info = await el.evaluate(Scenario.ANCHOR_INFO_JS)
+                    self.log.log(f"click diag: нет точки попадания в анкор {url[:70]} (box={box}, hit={hit!r}, anchor={last_anchor_info})")
+                    errors.append(f"no clickable point: hit={hit}")
+                    continue
+                await page.mouse.move(tx - self.rng.randint(15, 60), ty - self.rng.randint(10, 35), steps=10)
+                await page.wait_for_timeout(self.rng.randint(120, 350))
+                await page.mouse.move(tx, ty, steps=6)
+                await page.wait_for_timeout(self.rng.randint(120, 350))
+                # 3) перед кликом ещё раз проверить, что в точке всё ещё наш анкор
+                hit2 = await el.evaluate(Scenario.HIT_JS, [tx, ty])
+                if not (hit2 or {}).get("ok"):
+                    self.log.log(f"click diag: точка ({tx:.0f},{ty:.0f}) больше не на анкоре перед кликом: {hit2!r}")
+                    tried.append((tx, ty, (hit2 or {}).get("info")))
+                    continue
+                await page.mouse.click(tx, ty)
+                tried.append((tx, ty, hit))
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+                self.log.log(f"click main path failed: {e!r}; trying ElementHandle.click")
+                try:
+                    await el.click(timeout=5000)
+                except Exception as e2:  # noqa: BLE001
+                    errors.append(repr(e2))
+                    self.log.log(f"click failed {url}: {e!r} / {e2!r}")
+                    continue
+            res_page, new_tab, why = await self._wait_click_result(session, page, before, before_url)
+            if res_page is not None:
+                return res_page, new_tab
+            self.log.log(f"click diag: попытка {attempt} — {why} (url={url[:80]})")
+            before_url = page.url
+            before = list(getattr(session.ctx, "pages", []) or [])
+        # все попытки мимо — дамп с точками
+        await self._dump_click_fail(page, url, tried, {"reason": "nothing opened", "errors": errors[-4:],
+                                                         "anchor": last_anchor_info, "anchor_counts": ainfo})
+        if tried:
+            self.log.log(f"click did not open anything (url stays {page.url[:80]!r})")
+        else:
+            self.log.log(f"click failed {url}: {errors[-1] if errors else 'no clickable point'}")
         return None, False
 
     async def _walk(self, session, page, host: str, task: Task):
@@ -544,7 +717,9 @@ class Scenario:
             if left <= 0:
                 break
             try:
-                await page.mouse.wheel(self.rng.randint(200, 900))
+                # ВАЖНО: mouse.wheel требует ДВА аргумента (dx, dy) — раньше был один и TypeError
+                # молча проглатывался → во время WALK страница вообще не скроллилась
+                await page.mouse.wheel(0, self.rng.randint(200, 900))
             except Exception:
                 pass
             await asyncio.sleep(min(left, self.rng.uniform(4, 12)))

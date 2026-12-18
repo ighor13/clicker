@@ -17,6 +17,19 @@
 
 ## В работе / следующее
 
+### 18.12.2026 18:05 — клики по ссылкам: видимый анкор, проверка точки (elementFromPoint), ретрай, дамп с метками
+
+- Причина разбора: из 16 кликов по цели yurlov — 5 `click did not open anything` и 2 `click failed`.
+  `click failed` = `ElementHandle.click: element is not visible`: старый поиск брал ПЕРВЫЙ в DOM `a[href]` с этим href, а на SERP их несколько (заголовок `OrganicTitle-Link`, `Path-Item` и скрытые дубли); если первым шёл скрытый — box пустой → таймаут.
+  `did not open` — клик по координатам промахивался (то же видно по конкурентам: 18 `click opened nothing useful`, из них 8 — `ya.ru/project/browser/error3/...`, 6 — `ya.ru/images/search`).
+- `scenario.py` `_click_link` переписан: `_find_anchor` (все `a` с href → фильтр видимых → крупнейший), `_pick_click_point` (сетка/рандом точек, годится только та, где `document.elementFromPoint` = наш анкор или его потомок/родитель), `scrollIntoView({block:'center'})` перед кликом, повторная проверка `elementFromPoint` после подведения мыши, до 2 попыток, `_wait_click_result`.
+  При полной неудаче — `_dump_click_fail`: `/opt/clicker/logs/click_fail/<HHMMSS>_click_fail.png` (full-page с красными пронумерованными метками всех точек нажатия) + `.html` + `.json` (points[{x,y,hit{tag,cls,text}}], anchor{cls,text,x,y,w,h,scrollY,inView,...}, anchor_counts, errors); события `click_fail_dump`.
+  Логи: `anchor for URL: всего N, видимых M`, `click diag: ...`; старые фразы (`click did not open anything (url stays ...)`, `click failed ...`, `click opened nothing useful ...`) сохранены.
+- **Баг со скроллом в `_walk`**: было `page.mouse.wheel(randint(200,900))` — Playwright требует ДВА аргумента `(dx,dy)` → `TypeError` проглатывался `except: pass` → во время WALK страница не скроллилась вообще. Исправлено на `page.mouse.wheel(0, N)`.
+- Самотест (синтетическая страница): из двух `a` с одним href (display:none + видимый) выбран видимый (`count=2, visible=1`), точка попадает (hit: A.visible-title), с оверлеем — точки нет (hit: DIV). Попутно фикс: в Python-Playwright `get_property`, не `getProperty`.
+- Бэкап: `/opt/clicker/backup-1812-1805/scenario.py.bak`; md5 `scenario.py` `23008034d98d75d635cb7acb16e0cada` (локально = VM).
+- **В контейнерах новый код ещё не работал**: `watch-vnc` с 15:56 был со старым модулем в памяти. В 18:27 все контейнеры остановлены (`watch-vnc` Exited 143, `test-yurlov` Exited 143 — был остановлен раньше в 17:57), порты свободны. Завтра — новый `docker run` (или `watchvnc.sh`), код подхватится с `/opt/clicker/src/clicker/app` (bind-mount `/app`). В git пока НЕ закоммичено.
+
 ### 18.12.2026 15:57 — закрывалка «шторки» Яндекса («Часть сайтов недоступна / Скачайте Яндекс Браузер…»)
 
 - Что это: рекламный splashscreen Яндекса (в конфиге HTML: `type=splashscreen, variant=splashscreen-system, layout=system_center, curtain.type=download, product=browser, buttonYes="Ок", buttonNo="Нет, спасибо"`) поверх выдачи; может быть в shadow DOM (в `page.content()` текста нет). Показывается не только при lr=2 — живой случай 15:58:58 был с `lr=213` (Москва). Ссылки в DOM остаются, но клики перехватывает оверлей → куча `click did not open anything`.
